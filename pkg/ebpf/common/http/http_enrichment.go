@@ -207,7 +207,10 @@ func (e *HTTPEnricher) processBody(
 	scope config.HTTPParsingScope,
 	span *request.Span,
 ) string {
-	if !isJSONContentType(headers.Get("Content-Type")) {
+	contentType := headers.Get("Content-Type")
+	isJSON := isJSONContentType(contentType)
+	isSSE := scope == config.HTTPParsingScopeResponse && isSSEContentType(contentType)
+	if !isJSON && !isSSE {
 		return ""
 	}
 
@@ -258,15 +261,22 @@ func (e *HTTPEnricher) processBody(
 
 	// Read body (handles decompression for responses)
 	bodyBytes, err := readBody()
-	if err != nil || len(bodyBytes) == 0 {
+	if len(bodyBytes) == 0 || (err != nil && !isSSE) {
 		return ""
 	}
 
 	if effectiveAction == config.HTTPParsingActionInclude {
+		if isSSE {
+			return string(bodyBytes)
+		}
 		if !json.Valid(bodyBytes) {
 			return ""
 		}
 		return string(bodyBytes)
+	}
+
+	if isSSE {
+		return obfuscateSSEBody(bodyBytes, obfuscations)
 	}
 
 	// Obfuscate: parse, apply paths, re-serialize
@@ -326,6 +336,48 @@ func isJSONContentType(contentType string) bool {
 		return false
 	}
 	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+}
+
+func isSSEContentType(contentType string) bool {
+	if contentType == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return mediaType == "text/event-stream"
+}
+
+func obfuscateSSEBody(body []byte, obfuscations []bodyObfuscation) string {
+	lines := strings.SplitAfter(string(body), "\n")
+	for i, line := range lines {
+		content := strings.TrimSuffix(line, "\n")
+		ending := line[len(content):]
+		if strings.HasSuffix(content, "\r") {
+			content = strings.TrimSuffix(content, "\r")
+			ending = "\r" + ending
+		}
+
+		data, ok := extractSSEData(content)
+		if !ok || !json.Valid([]byte(data)) {
+			continue
+		}
+
+		parsed, err := oj.Parse([]byte(data))
+		if err != nil {
+			continue
+		}
+		for j := range obfuscations {
+			if err := obfuscations[j].path.Expr().Set(parsed, obfuscations[j].obfuscationString); err != nil {
+				continue
+			}
+		}
+
+		prefix := content[:len(content)-len(data)]
+		lines[i] = prefix + oj.JSON(parsed) + ending
+	}
+	return strings.Join(lines, "")
 }
 
 // urlPathMatches returns true if the request path matches any of the URL path patterns.
